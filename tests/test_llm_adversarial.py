@@ -609,6 +609,32 @@ def test_f2_json_style_secrets_masking():
     assert scrubbed_dict["auth_config"]["safe_metadata"]["port"] == 5432
 
 
+@pytest.mark.parametrize(
+    ("telemetry", "expected"),
+    [
+        (
+            r'{"Details": "\"service_api_key\" : \"ExampleValue\""}',
+            r'{"Details": "\"service_api_key\" : \"[SECRET_REDACTED]\""}',
+        ),
+        (
+            "serviceToken=ExampleValue admin.private-key:'SecondValue' processPWD=ThirdValue",
+            "serviceToken=[SECRET_REDACTED] admin.private-key:'[SECRET_REDACTED]' processPWD=[SECRET_REDACTED]",
+        ),
+        (
+            "serviceapi_key=ExampleValue password=short room.name=LivingRoom",
+            "serviceapi_key=ExampleValue password=short room.name=LivingRoom",
+        ),
+        (
+            "tool --config " + "sites/region-west/service.properties " * 256 + "db_password=ExampleValue",
+            "tool --config " + "sites/region-west/service.properties " * 256 + "db_password=[SECRET_REDACTED]",
+        ),
+    ],
+)
+def test_assignment_masking_preserves_telemetry_and_quotes(telemetry, expected):
+    scrubbed = PIIScrubber().scrub_dict({"Details": [{"CommandLine": telemetry}]})
+    assert scrubbed == {"Details": [{"CommandLine": expected}]}
+
+
 def test_f3_credit_card_luhn_preserves_log_numbers_and_timestamps():
     """Verify PIIScrubber does NOT redact 16-digit log record IDs or timestamps, but redacts valid cards."""
     scrubber = PIIScrubber()
