@@ -160,12 +160,13 @@ class TimelineBuilder:
             if key not in meta_by_group:
                 meta_by_group[key] = (corr_type, corr_reason)
 
-        # 2. Build fast indicator-to-enrichment index for O(1) matching
-        enrichment_index: Dict[str, List[EnrichmentResult]] = defaultdict(list)
+        # 2. Index each result once, keeping the first record for each result identity.
+        enrichment_index: Dict[str, Dict[Tuple[str, str, str], EnrichmentResult]] = defaultdict(dict)
         if enrichment_data:
             for item in enrichment_data:
                 ind_key = item.indicator.strip().lower()
-                enrichment_index[ind_key].append(item)
+                result_key = (item.provider, item.indicator_type, item.indicator)
+                enrichment_index[ind_key].setdefault(result_key, item)
 
         timelines: List[ThreatTimeline] = []
 
@@ -231,17 +232,14 @@ class TimelineBuilder:
 
                 # Associate threat intelligence relevant to this chunk's alerts
                 timeline_enrichments: List[EnrichmentResult] = []
-                seen_enrichments = set()
+                seen_indicators = set()
 
                 for alert in chunk:
                     for ind in alert.extracted_indicators:
                         ind_key = ind.strip().lower()
-                        if ind_key in enrichment_index:
-                            for enr in enrichment_index[ind_key]:
-                                enr_id = (enr.provider, enr.indicator_type, enr.indicator)
-                                if enr_id not in seen_enrichments:
-                                    seen_enrichments.add(enr_id)
-                                    timeline_enrichments.append(enr)
+                        if ind_key in enrichment_index and ind_key not in seen_indicators:
+                            seen_indicators.add(ind_key)
+                            timeline_enrichments.extend(enrichment_index[ind_key].values())
 
                 timeline = ThreatTimeline(
                     grouping_key=group_key,

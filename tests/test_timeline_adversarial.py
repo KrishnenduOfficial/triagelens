@@ -168,6 +168,42 @@ def test_cross_pollination_defense_50_groups(builder):
         assert timeline.enrichment_data[0].indicator == expected_ip
 
 
+def test_enrichment_matching_preserves_first_results_in_each_chunk(builder):
+    first = EnrichmentResult(
+        indicator="Example.com",
+        indicator_type="domain",
+        provider="virustotal",
+        is_malicious=False,
+        raw_response={"record": "first"},
+    )
+    duplicate = first.model_copy(update={"raw_response": {"record": "later"}})
+    other_provider = first.model_copy(update={"provider": "urlhaus"})
+    other_spelling = first.model_copy(update={"indicator": "example.com"})
+    other_domain = first.model_copy(update={"indicator": "unrelated.example"})
+    start = datetime(2026, 11, 5, tzinfo=timezone.utc)
+    alerts = [
+        NormalizedAlert(
+            source_dataset="synthetic_soc",
+            source_file="alerts.json",
+            event_type="network_connection",
+            original_record={"host": "WORKSTATION-01"},
+            extracted_indicators=indicators,
+            timestamp=start + timedelta(minutes=minutes),
+        )
+        for minutes, indicators in [(0, ["EXAMPLE.COM"]), (1, ["example.com"]), (2, [" Example.com "])]
+    ]
+
+    timelines = builder.build_timelines(
+        alerts,
+        [first, other_domain, duplicate, other_provider, other_spelling],
+        max_events_per_timeline=2,
+    )
+
+    expected = [first, other_provider, other_spelling]
+    assert [timeline.total_events for timeline in timelines] == [2, 1]
+    assert [timeline.enrichment_data for timeline in timelines] == [expected, expected]
+
+
 # ---------------------------------------------------------------------------
 # 4. Grouping by original_record Attributes
 # ---------------------------------------------------------------------------
