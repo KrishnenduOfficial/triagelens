@@ -74,15 +74,14 @@ class PIIScrubber:
         r")\b"
     )
 
-    # Key-value secret assignments: supports quoted keys, escaped quotes, unquoted keys,
-    # embedded/prefixed keys (e.g. db_password, admin_api_key), and '=' or ':' separators
-    KV_SECRET_PATTERN = re.compile(
-        r"(?i)((?:\\?[\"']|\b)(?:[a-zA-Z0-9_\-\.]+[_\-\.])?"
-        r"(?:api[_-]?key|secret[_-]?key|aws_secret_access_key|[a-zA-Z0-9_\-\.]*[_-]?token|"
-        r"private[_-]?key|client[_-]?secret|"
-        r"[a-zA-Z0-9_\-\.]*[_-]?(?:password|passwd|pwd))(?:\\?[\"'])?\s*[:=]\s*\\?[\"']?)"
-        r"([^\"'\s\r\n\\]{6,})"
-        r"(\\?[\"']?)"
+    _KEY_RUN = re.compile(r"(?i)[a-z0-9_.-]+")
+    _KEY_SUFFIX = re.compile(
+        r"(?i)(?:(?P<free_prefix>token|password|passwd|pwd)|"
+        r"api[_-]?key|secret[_-]?key|aws_secret_access_key|private[_-]?key|client[_-]?secret)\Z"
+    )
+    _KEY_BOUNDARY = re.compile(r"\b")
+    _ASSIGNMENT_VALUE = re.compile(
+        r"""(?:\\?["'])?\s*[:=]\s*\\?["']?(?P<value>[^"'\s\\]{6,})\\?["']?"""
     )
 
     # Authorization Bearer tokens
@@ -96,6 +95,48 @@ class PIIScrubber:
     SECRET_KEY_PATTERN = re.compile(
         r"(?i)(?:^|[_-])(?:password|passwd|pwd|token|tokens|secret|secrets|apikey|apikeys|api_key|api_keys|private_key|client_secret)(?:$|[_-])"
     )
+
+    def _scrub_assignments(self, text: str) -> str:
+        """Scan disjoint key runs, checking only a bounded suffix of each run."""
+        parts = []
+        cursor = copied = 0
+        while key := self._KEY_RUN.search(text, cursor):
+            start, end = key.span()
+            quoted = start > cursor and text[start - 1] in "\"'"
+            cursor = end
+            suffix = self._KEY_SUFFIX.search(
+                text, max(start, end - len("aws_secret_access_key")), end
+            )
+            if suffix is None:
+                continue
+
+            suffix_start = suffix.start()
+            # A bare suffix can start at a word boundary. Otherwise check for
+            # an opening quote or boundary far enough back for a valid prefix.
+            if suffix.group("free_prefix"):
+                last_start = suffix_start
+            elif suffix_start > start and text[suffix_start - 1] in "_.-":
+                last_start = suffix_start - 2  # Nonempty prefix plus separator.
+            else:
+                last_start = start - 1
+            if not (
+                self._KEY_BOUNDARY.match(text, suffix_start)
+                or (quoted and suffix_start == start)
+                or (
+                    last_start >= start
+                    and (quoted or self._KEY_BOUNDARY.search(text, start, last_start + 1))
+                )
+            ):
+                continue
+
+            assignment = self._ASSIGNMENT_VALUE.match(text, end)
+            if assignment is not None:
+                value_start, value_end = assignment.span("value")
+                parts.extend((text[copied:value_start], "[SECRET_REDACTED]"))
+                copied = value_end
+                cursor = assignment.end()
+        parts.append(text[copied:])
+        return "".join(parts)
 
     def _replace_cc_if_valid(self, match: re.Match) -> str:
         """Callback for CC_PATTERN replacement that requires Luhn validation."""
@@ -143,7 +184,7 @@ class PIIScrubber:
         result = self.BEARER_PATTERN.sub(r"\g<1>[SECRET_REDACTED]", result)
 
         # 4. Redact Key-Value secrets (JSON-aware, supports quotes, prefixes, separators)
-        result = self.KV_SECRET_PATTERN.sub(r"\g<1>[SECRET_REDACTED]\g<3>", result)
+        result = self._scrub_assignments(result)
 
         # 5. Redact Emails
         result = self.EMAIL_PATTERN.sub("[EMAIL_REDACTED]", result)
