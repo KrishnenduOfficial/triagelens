@@ -1,11 +1,13 @@
 """Adversarial and extreme edge-case tests for the Alert Intake Engine."""
 
+import csv
 from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
 import pytest
 
+from src.engine import intake
 from src.engine.intake import AlertIntakeEngine
 from src.models.alert import NormalizedAlert
 
@@ -130,6 +132,67 @@ def test_adversarial_csv_delimiter_injection(intake_engine, tmp_path):
     assert "Line 1, with commas" in alerts[0].original_record["raw_message"]
     assert "10.0.0.1" in alerts[0].extracted_indicators
     assert "10.0.0.2" in alerts[0].extracted_indicators
+
+
+@pytest.mark.parametrize(
+    ("budget", "limit", "error"),
+    [
+        ("_MAX_CSV_BYTES", 16, "byte limit"),
+        ("_MAX_CSV_COLUMNS", 2, "column limit"),
+        ("_MAX_CSV_CELLS", 5, "expanded record limit"),
+        ("_MAX_CSV_KEY_CHARS", 23, "expanded record limit"),
+    ],
+)
+def test_csv_rejects_over_budget_file_before_yielding(
+    intake_engine, tmp_path, monkeypatch, budget, limit, error
+):
+    monkeypatch.setattr(intake, budget, limit)
+    oversized = tmp_path / "first.csv"
+    oversized.write_text("event_type,a,b\none\ntwo\n", encoding="utf-8")
+    (tmp_path / "second.csv").write_text("id\nok\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match=error):
+        intake_engine.ingest_csv(oversized)
+    assert [a.event_type for batch in intake_engine.ingest_directory(tmp_path, 1)
+            for a in batch] == ["ok"]
+
+
+def test_csv_rejects_late_extra_fields_before_yielding(intake_engine, tmp_path):
+    path = tmp_path / "extra.csv"
+    path.write_text("event_type,source\nfirst,test\nsecond,test,extra\n", encoding="utf-8")
+    assert list(intake_engine.ingest_directory(tmp_path, 1)) == []
+
+
+def test_csv_fallback_applies_expanded_cell_limit(intake_engine, tmp_path, monkeypatch):
+    path = tmp_path / "fallback.csv"
+    path.write_text('id,a,b\n"alpha\nbravo\n', encoding="utf-8")
+    previous_limit = csv.field_size_limit(8)
+    try:
+        # The quoted multiline field exceeds the parser's field limit; the
+        # fallback reads it as two short records with three cells each.
+        assert [a.event_type for a in intake_engine.ingest_csv(path)] == ['"alpha', "bravo"]
+        monkeypatch.setattr(intake, "_MAX_CSV_CELLS", 5)
+        assert list(intake_engine.ingest_directory(tmp_path, 1)) == []
+    finally:
+        csv.field_size_limit(previous_limit)
+
+
+def test_csv_normalizes_only_the_current_batch(intake_engine, tmp_path, monkeypatch):
+    path = tmp_path / "alerts.csv"
+    path.write_text("id,source\none\ntwo\n", encoding="utf-8-sig")
+    normalize = intake_engine._normalize_fields
+    seen = []
+
+    def track(row):
+        seen.append(row["id"])
+        return normalize(row)
+
+    monkeypatch.setattr(intake_engine, "_normalize_fields", track)
+    batches = intake_engine.ingest_directory(tmp_path, 1)
+    first = next(batches)[0]
+    assert first.original_record == {"id": "one", "source": None}
+    assert seen == ["one"]
+    assert [batch[0].event_type for batch in batches] == ["two"]
 
 
 def test_adversarial_json_deeply_nested(intake_engine, tmp_path):

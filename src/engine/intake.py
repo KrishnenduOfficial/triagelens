@@ -8,13 +8,19 @@ import logging
 import math
 from pathlib import Path
 import re
-from typing import Any, Dict, Generator, List, Optional, Union
+from typing import Any, Dict, Generator, Iterator, List, Optional, Union
 
 from src.models.alert import NormalizedAlert
 from src.engine.evtx import EvtxIntakeEngine
 from src.engine.ground_truth import DatasetGroundTruthMapper
 
 logger = logging.getLogger(__name__)
+
+# Per-file budgets for in-memory telemetry intake on modest hardware.
+_MAX_CSV_BYTES = 16 * 1024 * 1024
+_MAX_CSV_COLUMNS = 1024
+_MAX_CSV_CELLS = 250_000
+_MAX_CSV_KEY_CHARS = 16 * 1024 * 1024
 
 
 class AlertIntakeEngine:
@@ -24,9 +30,15 @@ class AlertIntakeEngine:
         self.evtx = EvtxIntakeEngine(ground_truth_mapper=ground_truth_mapper)
 
     @staticmethod
-    def _read_file_text(file_path: Path) -> str:
+    def _read_file_text(file_path: Path, *, max_bytes: int | None = None) -> str:
         """Reads a text file handling UTF-8, UTF-8 with BOM, UTF-16, and fallback encodings."""
-        raw_bytes = file_path.read_bytes()
+        if max_bytes is None:
+            raw_bytes = file_path.read_bytes()
+        else:
+            with file_path.open("rb") as stream:
+                raw_bytes = stream.read(max_bytes + 1)
+            if len(raw_bytes) > max_bytes:
+                raise ValueError("Input file exceeds byte limit")
         if not raw_bytes:
             return ""
 
@@ -346,68 +358,71 @@ class AlertIntakeEngine:
         return normalized_alerts
 
     def ingest_csv(self, file_path: Union[str, Path]) -> List[NormalizedAlert]:
-        """Ingests security alerts from a CSV file and normalizes them.
+        """Return normalized alerts from one CSV file within the intake budgets."""
+        return list(self._iter_csv(file_path))
 
-        Args:
-            file_path: Path to the CSV file to ingest.
+    @staticmethod
+    def _validate_csv_rows(reader: Iterator[List[str]]) -> None:
+        header = next(reader, None)
+        if header is None:
+            raise ValueError("Empty or headerless CSV file")
+        width = len(header)
+        if width > _MAX_CSV_COLUMNS:
+            raise ValueError("CSV header exceeds column limit")
+        key_chars = sum(map(len, header))
+        cells = expanded_key_chars = 0
+        for row in reader:
+            if not row:
+                continue
+            if len(row) > width:
+                # DictReader uses a None key for extra fields, which the model rejects.
+                raise ValueError("CSV row has more fields than its header")
+            cells += width
+            expanded_key_chars += key_chars
+            if cells > _MAX_CSV_CELLS or expanded_key_chars > _MAX_CSV_KEY_CHARS:
+                raise ValueError("CSV exceeds expanded record limit")
 
-        Returns:
-            A list of validated NormalizedAlert instances.
-
-        Raises:
-            FileNotFoundError: If the file does not exist.
-            ValueError: If the CSV file is empty, headerless, or unparseable.
-        """
+    def _iter_csv(self, file_path: Union[str, Path]) -> Generator[NormalizedAlert, None, None]:
         path = Path(file_path)
         if not path.is_file():
             logger.error("Alert file not found")
             raise FileNotFoundError("Alert file not found")
 
         logger.info("Ingesting alerts from CSV file")
-        text = self._read_file_text(path)
+        text = self._read_file_text(path, max_bytes=_MAX_CSV_BYTES)
         if not text.strip():
             logger.error("Empty CSV file")
             raise ValueError("Empty or headerless CSV file")
 
-        rows: List[Dict[str, Any]] = []
-        try:
-            reader = csv.DictReader(io.StringIO(text))
-            if reader.fieldnames is None:
-                raise ValueError("Empty or headerless CSV file")
-            rows = list(reader)
-        except (csv.Error, ValueError):
+        # Validate the same bounded snapshot that will be used for emission.
+        # This keeps a late parse error or limit violation from emitting a prefix.
+        with io.StringIO(text) as stream:
+            dialect_options: Dict[str, Any] = {}
             try:
-                reader = csv.DictReader(
-                    io.StringIO(text), quoting=csv.QUOTE_NONE, escapechar="\\"
+                self._validate_csv_rows(csv.reader(stream))
+            except csv.Error:
+                stream.seek(0)
+                dialect_options = {"quoting": csv.QUOTE_NONE, "escapechar": "\\"}
+                try:
+                    self._validate_csv_rows(csv.reader(stream, **dialect_options))
+                except csv.Error:
+                    logger.error("Malformed CSV in input file")
+                    raise ValueError("Malformed CSV in input file") from None
+
+            stream.seek(0)
+            count = 0
+            for count, row in enumerate(csv.DictReader(stream, **dialect_options), start=1):
+                norm_fields = self._normalize_fields(row)
+                yield NormalizedAlert(
+                    timestamp=norm_fields["timestamp"],
+                    source_dataset=norm_fields["source_dataset"],
+                    source_file=str(file_path),
+                    event_type=norm_fields["event_type"],
+                    original_record=row,
+                    extracted_indicators=norm_fields["indicators"],
+                    ground_truth_label=norm_fields["ground_truth_label"],
                 )
-                if reader.fieldnames is None:
-                    raise ValueError("Empty or headerless CSV file")
-                rows = list(reader)
-            except Exception:
-                logger.error("Malformed CSV in input file")
-                raise ValueError("Malformed CSV in input file") from None
-
-        normalized_alerts: List[NormalizedAlert] = []
-        for row in rows:
-            row_dict = dict(row)
-            norm_fields = self._normalize_fields(row_dict)
-
-            alert = NormalizedAlert(
-                timestamp=norm_fields["timestamp"],
-                source_dataset=norm_fields["source_dataset"],
-                source_file=str(file_path),
-                event_type=norm_fields["event_type"],
-                original_record=row_dict,
-                extracted_indicators=norm_fields["indicators"],
-                ground_truth_label=norm_fields["ground_truth_label"],
-            )
-            normalized_alerts.append(alert)
-
-        logger.info(
-            "Successfully ingested %d records",
-            len(normalized_alerts),
-        )
-        return normalized_alerts
+            logger.info("Successfully ingested %d records", count)
 
     def ingest_directory(
         self, dir_path: Union[str, Path], batch_size: int = 100
@@ -415,8 +430,8 @@ class AlertIntakeEngine:
         """Process JSON/CSV/EVTX files and yield batches of NormalizedAlerts.
 
         EVTX streams through a single-chunk native parser. Its cumulative error
-        counters are available as ``engine.evtx.stats``. JSON/CSV retain their
-        existing whole-file loading behavior.
+        counters are available as ``engine.evtx.stats``. CSV validates a bounded
+        snapshot before yielding alerts. JSON loads the entire file.
 
         Adversarially resilient: skips empty, unreadable, corrupt, or unsupported files
         without halting batch iteration or throwing unhandled exceptions.
@@ -473,7 +488,7 @@ class AlertIntakeEngine:
                 elif suffix == ".json":
                     alerts = self.ingest_json(file_path)
                 elif suffix == ".csv":
-                    alerts = self.ingest_csv(file_path)
+                    alerts = self._iter_csv(file_path)
                 else:
                     continue
 
